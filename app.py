@@ -1,16 +1,49 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, re, sys, time, random, requests, subprocess,ctypes
+import os, re, sys, time, random, requests, subprocess, ctypes
+from datetime import datetime, timedelta, timezone
 from seleniumbase import SB
 
 # 环境变量配置(可以直接私库在双引号里填写)
 EMAIL         = os.environ.get("EMAIL") or ""           # 邮箱必填，登录和通知使用
 PASSWORD      = os.environ.get("PASSWORD") or ""        # 主用密码登录方式, 失败时才使用,必须填写
 TG_CHAT_ID    = os.environ.get("TG_CHAT_ID") or ""      # TG chat id,不填写不通知，需和bot token一起填写生效
-TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token 
+TG_BOT_TOKEN  = os.environ.get("TG_BOT_TOKEN") or ""    # TG bot token
 
 BASE_URL = "https://bot-hosting.net"
+
+DATE_FILE = "date.txt"
+RENEW_INTERVAL_DAYS = 4
+BJ_TZ = timezone(timedelta(hours=8))
+
+def get_bj_today():
+    return datetime.now(BJ_TZ).date()
+
+def is_renewal_due() -> bool:
+    if not os.path.exists(DATE_FILE):
+        return True
+    try:
+        with open(DATE_FILE, "r", encoding="utf-8") as f:
+            raw = f.read().strip()[:10]
+        if not raw:
+            return True
+        last_date = datetime.strptime(raw, "%Y-%m-%d").date()
+        next_date = last_date + timedelta(days=RENEW_INTERVAL_DAYS)
+        today = get_bj_today()
+        if today < next_date:
+            print(f"⏭️ 上次续期: {last_date}，下次到期: {next_date}，今日: {today}，未到期，跳过执行")
+            return False
+        return True
+    except Exception as e:
+        print(f"⚠️ 解析 {DATE_FILE} 失败 ({e})，按到期处理")
+        return True
+
+def update_date_file():
+    today_str = get_bj_today().strftime("%Y-%m-%d")
+    with open(DATE_FILE, "w", encoding="utf-8") as f:
+        f.write(today_str + "\n")
+    print(f"📝 已更新 {DATE_FILE} 为 {today_str}")
 
 if not (EMAIL and PASSWORD):
     print("ℹ️ 未配置 EMAIL 和 PASSWORD,脚本终止。")
@@ -39,8 +72,8 @@ def format_notification(status: str, extra: str = "", error: str = "", expiry_da
         else:
             masked_email = f"{name}@{domain}"
     else:
-        masked_email = EMAIL[:2] + '****' 
-    
+        masked_email = EMAIL[:2] + '****'
+
     lines = [
         "🇫🇮 Bot-hosting 续期通知",
         "",
@@ -98,7 +131,7 @@ def diag_turnstile_dom(sb, errors=None):
         for err in errors:
             print("   [diag][exec-error] " + str(err)[:200])
 
-#  页面注入脚本
+# 页面注入脚本
 # Turnstile token（官方 JS 接口 或 表单隐藏域），未通过时为空串
 TURNSTILE_TOKEN_JS = """
 try { if (window.turnstile && window.turnstile.getResponse) {
@@ -112,6 +145,7 @@ return document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
 ) !== null;
 """
+
 TS_COORDS_JS = """
 function findWidget(root) {
     var els = root.querySelectorAll(
@@ -277,7 +311,7 @@ def solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8) -> bool:
 def handle_turnstile(sb) -> bool:
     print("🛡️ 处理 Turnstile 验证...")
     return solve_turnstile(sb, timeout=90, tag="Turnstile", first_wait=8)
-    
+
 # 获取当前出口ip
 def get_current_ip(proxy_server: str = "") -> str:
     proxies = None
@@ -319,13 +353,13 @@ def extract_expiry_date(page_source: str) -> str:
         r"[Ee]xpires\s*[:\-]?\s*" + DATE_RE,   # 优先匹配包含 "Expires" 的
         DATE_RE,                                # 兜底匹配
     ]
-    
+
     for pattern in patterns:
         match = re.search(pattern, page_source)
         if match:
             # match.group(1) 现在能准确拿到完整的日期字符串
             return normalize_date(match.group(1))
-            
+
     return None
 
 # 优先从 DOM 的 st-meta 元素提取到期日期 (不依赖页面语言)
@@ -342,13 +376,16 @@ def get_expiry_from_dom(sb) -> str:
 
 # 主流程
 def main():
+    if not is_renewal_due():
+        return
+
     print("#" * 25)
     print("   Bot-hosting 自动续期")
     print("#" * 25)
 
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     PROXY_SERVER = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:1080"
-    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true" 
+    HEADLESS = os.environ.get("HEADLESS", "false").lower() == "true"
 
     sb_kwargs = {"uc": True, "headless": HEADLESS, "locale_code": "en-US"}
 
@@ -413,7 +450,7 @@ def main():
                 else:
                     print(f"❌ Password 登录后仍未到达账单页，当前URL: {current_url}")
             except Exception as e:
-                    print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
+                print(f"❌ Password 登录过程异常: {type(e).__name__}: {str(e)[:150]}")
 
         if not login_ok:
             send_telegram_message(format_notification("❌ 登录失败", error="Password 登录失败"))
@@ -492,11 +529,11 @@ def main():
 
             # 点击续期按钮
             print("⏳ 等待续期按钮可用并点击...")
-            time.sleep(5) 
+            time.sleep(5)
 
             modal_button_clicked = False
             try:
-                selector = 'div[role="dialog"] button.btn-primary' 
+                selector = 'div[role="dialog"] button.btn-primary'
                 sb.click(selector, timeout=8)
                 modal_button_clicked = True
                 print("✅ 已点击续期按钮")
@@ -521,6 +558,7 @@ def main():
                 print(f"✅ 续期成功！新的倒计时: {new_countdown}")
                 if new_expiry:
                     print(f"📅 新的到期日期: {new_expiry}")
+                update_date_file()
                 send_telegram_message(
                     format_notification(
                         "✅ 续期成功",
@@ -531,6 +569,7 @@ def main():
             else:
                 if new_expiry and new_expiry != current_expiry:
                     print(f"✅ 续期成功，到期日期已更新为: {new_expiry}")
+                    update_date_file()
                     send_telegram_message(
                         format_notification(
                             "✅ 续期成功",
