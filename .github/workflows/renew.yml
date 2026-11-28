@@ -2,7 +2,7 @@ name: Auto Renew Bot-hosting
 
 on:
   schedule:
-    - cron: '30 22 * * *' # 每天UTC 1点 (北京时间9点, 一般都会推迟),自行根据服务到期时间调整
+    - cron: '36 19 * * *' # (北京时间次日3:36), 自行根据服务到期时间调整
   workflow_dispatch:
 
 jobs:
@@ -10,17 +10,46 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       actions: write
-      contents: read
+      contents: write
 
     steps:
       - uses: actions/checkout@v6
 
+      - name: 📅 检查 date.txt 是否到期
+        id: check_date
+        run: |
+          TODAY=$(TZ='Asia/Shanghai' date +%Y-%m-%d)
+          if [ ! -f date.txt ]; then
+            echo "date.txt 不存在，继续执行续期"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          LAST_DATE=$(head -n 1 date.txt | tr -d '\r\n' | cut -c1-10)
+          TARGET_DATE=$(date -d "$LAST_DATE + 4 days" +%Y-%m-%d 2>/dev/null || echo "")
+
+          if [ -z "$TARGET_DATE" ]; then
+            echo "date.txt 内容无效 ($LAST_DATE)，继续执行续期"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$TODAY" < "$TARGET_DATE" ]]; then
+            echo "上次续期: $LAST_DATE，下次到期: $TARGET_DATE，今日: $TODAY（未到期，跳过后续步骤）"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "上次续期: $LAST_DATE，已到达续期日期 ($TARGET_DATE)，开始执行"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: ⚙ 设置 Python
+        if: steps.check_date.outputs.should_run == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: 🛠️ 安装系统依赖和 Python 依赖
+        if: steps.check_date.outputs.should_run == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget
@@ -28,6 +57,7 @@ jobs:
           seleniumbase install chromedriver
 
       - name: ⚙ 设置代理 (sing-box)
+        if: steps.check_date.outputs.should_run == 'true'
         continue-on-error: true
         env:
           NODE_LINK: ${{ secrets.NODE_LINK }}
@@ -35,6 +65,7 @@ jobs:
           bash <(wget -qO- https://main.ssss.nyc.mn/setup_proxy.sh)
 
       - name: 🚀 运行续期脚本
+        if: steps.check_date.outputs.should_run == 'true'
         env:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
@@ -43,8 +74,21 @@ jobs:
         run: |
           xvfb-run --auto-servernum python3 app.py
 
+      - name: 💾 更新 date.txt 到仓库
+        if: steps.check_date.outputs.should_run == 'true'
+        run: |
+          if [ -n "$(git status --porcelain date.txt)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add date.txt
+            git commit -m "chore: update renewal date to $(cat date.txt)"
+            git push
+          else
+            echo "date.txt 无变更，跳过提交"
+          fi
+
       - name: 🧽 清理进程和临时文件
-        if: always()
+        if: always() && steps.check_date.outputs.should_run == 'true'
         run: |
           pkill -f sing-box || true
           pkill -f chromedriver || true
@@ -53,7 +97,7 @@ jobs:
           rm -f sing-box sing-box-config.json sing-box.log
 
       - name: 🧹 清理旧的工作流运行记录
-        if: always()
+        if: always() && steps.check_date.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
